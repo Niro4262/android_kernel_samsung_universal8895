@@ -1249,6 +1249,29 @@ exit_store:
 	return size;
 }
 
+
+#ifdef CONFIG_SUPPORT_DOZE
+extern int panel_fix_green(struct panel_device *panel);
+
+static ssize_t greenfix_trigger_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t size)
+{
+	struct panel_device *panel = dev_get_drvdata(dev);
+	int value, ret;
+
+	if (panel == NULL)
+		return -EINVAL;
+	if (sscanf(buf, "%9d", &value) != 1 || value != 1)
+		return -EINVAL;
+
+	mutex_lock(&panel->io_lock);
+	ret = panel_fix_green(panel);
+	mutex_unlock(&panel->io_lock);
+
+	dev_info(dev, "%s, greenfix pulse ret %d\n", __func__, ret);
+	return ret ? ret : (ssize_t)size;
+}
+#endif
 static ssize_t alpm_show(struct device *dev,
 	struct device_attribute *attr, char *buf)
 {
@@ -2041,6 +2064,9 @@ struct device_attribute panel_attrs[] = {
 	__PANEL_ATTR_RW(adaptive_control, 0664),
 	__PANEL_ATTR_RW(siop_enable, 0664),
 	__PANEL_ATTR_RW(temperature, 0664),
+#ifdef CONFIG_SUPPORT_DOZE
+	__PANEL_ATTR_WO(greenfix_trigger, 0200),
+#endif
 	__PANEL_ATTR_RW(read_mtp, 0644),
 	__PANEL_ATTR_RW(mcd_mode, 0664),
 #ifdef CONFIG_PANEL_AID_DIMMING

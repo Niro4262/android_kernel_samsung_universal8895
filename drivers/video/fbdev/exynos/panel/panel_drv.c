@@ -1221,6 +1221,48 @@ static int panel_set_finger_layer(struct panel_device *panel, void *arg)
 	return ret;
 }
 #endif
+
+#ifdef CONFIG_SUPPORT_DOZE
+/* Screen-on ALPM pulse. Caller (sysfs store) must hold panel->io_lock.
+ * panel_doze() internally takes panel_bl->lock for the set-alpm segment (existing ioctl path). */
+int panel_fix_green(struct panel_device *panel)
+{
+	int ret;
+	int volt;
+
+	if (panel->state.cur_state != PANEL_STATE_NORMAL ||
+	    panel->state.disp_on != PANEL_DISPLAY_ON) {
+		panel_info("PANEL:INFO:%s:skip, state:%d disp_on:%d\n", __func__,
+			   panel->state.cur_state, panel->state.disp_on);
+		return -EINVAL;
+	}
+
+	panel_info("PANEL:INFO:%s:ALPM pulse start (screen-on)\n", __func__);
+	ret = panel_doze(panel);
+	if (ret) {
+		panel_err("PANEL:ERR:%s:failed to enter alpm (%d), restoring\n",
+			  __func__, ret);
+		panel_sleep_out(panel);
+		return ret;
+	}
+
+	usleep_range(126 * 1000, 126 * 1000 + 10);
+
+	ret = panel_sleep_out(panel);
+	if (ret) {
+		panel_err("PANEL:ERR:%s:failed to exit alpm (%d)\n", __func__, ret);
+		return ret;
+	}
+
+	volt = regulator_get_voltage(panel->pad.regulator[REGULATOR_1p6V]);
+	if (volt != BUCK_NORMAL_VOLT)
+		panel_warn("PANEL:WARN:%s:vdd_1p6=%d after pulse (expected %d)\n",
+			   __func__, volt, BUCK_NORMAL_VOLT);
+
+	panel_info("PANEL:INFO:%s:ALPM pulse done (screen-on)\n", __func__);
+	return 0;
+}
+#endif
 static long panel_core_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	int ret = 0;
