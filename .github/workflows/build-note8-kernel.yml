@@ -16,64 +16,55 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git-lfs gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi mkbootimg zip
+          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi mkbootimg zip
           mkbootimg --version || true
-      - name: Fetch clang r416183b prebuilt (sparse)
+      - name: Fetch matched Clang r416183b (7284624) — FAIL FAST, no fallback
         run: |
-          set -x
-          OK=0
-          for br in android-mainline android15-release android14-release android13-release android12-release; do
-            rm -rf clang-prebuilt
-            if git clone --depth 1 --branch $br --filter=blob:none --sparse https://android.googlesource.com/kernel/prebuilts/clang/host/linux-x86 clang-prebuilt 2>/dev/null; then
-              if [ -d clang-prebuilt/clang-r416183b ]; then
-                git -C clang-prebuilt sparse-checkout set clang-r416183b
-                git -C clang-prebuilt checkout
-                OK=1; echo "USING clang-r416183b from branch $br"; break
-              fi
-            fi
-          done
-          if [ "$OK" = "1" ]; then
-            echo "CLANG_DIR=$PWD/clang-prebuilt/clang-r416183b" >> $GITHUB_ENV
-          else
-            echo "WARN: clang-r416183b not found, listing available:"
-            ls clang-prebuilt 2>/dev/null || true
-            echo "FALLBACK=clang-apt" >> $GITHUB_ENV
-          fi
+          set -euo pipefail
+          git clone --depth 1 --branch lineage-20.0 \
+            https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b clang-prebuilt
+          export CLANG_DIR=$PWD/clang-prebuilt
+          test -x "$CLANG_DIR/bin/clang"
+          "$CLANG_DIR/bin/clang" --version | tee clang_version.txt
+          grep -q "7284624" clang_version.txt
+          grep -qi "r416183b" clang_version.txt
+          sha256sum "$CLANG_DIR/bin/clang" | tee clang_sha256.txt
+          echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
+          echo "TOOLCHAIN_VERIFIED clang r416183b (7284624)"
       - name: Show toolchain
         run: |
-          if [ -n "$CLANG_DIR" ]; then export PATH=$CLANG_DIR/bin:$PATH; fi
-          clang --version || clang-14 --version || gcc --version
-          git rev-parse HEAD
-          git log --oneline -3
-      - name: Configure + smoke-compile patched objects
+          export PATH=$CLANG_DIR/bin:$PATH
+          which clang; clang --version | head -2
+          git rev-parse HEAD; git log --oneline -3
+          aarch64-linux-gnu-gcc --version | head -1 || true
+      - name: Configure + smoke-compile patched objects (Clang)
         run: |
-          set -x
-          if [ -n "$CLANG_DIR" ]; then export PATH=$CLANG_DIR/bin:$PATH; fi
+          set -euo pipefail
+          export PATH=$CLANG_DIR/bin:$PATH
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-          if [ -n "$CLANG_DIR" ]; then
-            export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
-          fi
+          export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+          echo "STAGE smoke-compiler: $(clang --version | head -1)" | tee -a smoke.log
           make exynos8895-greatlte_defconfig
-          make -j$(nproc) drivers/video/fbdev/exynos/panel/panel_drv.o drivers/video/fbdev/exynos/panel/sysfs.o 2>&1 | tee smoke.log
-          grep -iE 'error|warning.*panel|greenfix' smoke.log || true
-      - name: Full kernel build
+          make -j$(nproc) drivers/video/fbdev/exynos/panel/panel_drv.o drivers/video/fbdev/exynos/panel/sysfs.o 2>&1 | tee -a smoke.log
+      - name: Full kernel build (Clang)
         run: |
-          set -x
-          if [ -n "$CLANG_DIR" ]; then export PATH=$CLANG_DIR/bin:$PATH; fi
+          set -euo pipefail
+          export PATH=$CLANG_DIR/bin:$PATH
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-          if [ -n "$CLANG_DIR" ]; then
-            export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
-          fi
-          make -j$(nproc) Image dtb.img 2>&1 | tee build.log
+          export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+          echo "STAGE full-compiler: $(clang --version | head -1)" | tee build.log
+          make -j$(nproc) Image dtb.img 2>&1 | tee -a build.log
       - name: Package boot.img (stock ramdisk, rebuilt dtb)
         run: |
           set -x
           cp .config kernel.config
-          ls -la arch/arm64/boot/Image arch/arm64/boot/dtb.img ci_boot/stock_ramdisk.gz
+          ls -la arch/arm64/boot/Image arch/arm64/boot/dtb.img ci_boot/stock_ramdisk.gz ci_boot/stock_dtb.img || true
+          echo "DTB rebuilt:"; sha256sum arch/arm64/boot/dtb.img; stat -c%s arch/arm64/boot/dtb.img
+          echo "DTB stock(trimmed from device BOOT):"; sha256sum ci_boot/stock_dtb.img; stat -c%s ci_boot/stock_dtb.img
           mkbootimg --kernel arch/arm64/boot/Image \
             --ramdisk ci_boot/stock_ramdisk.gz \
             --dtb arch/arm64/boot/dtb.img \
@@ -81,11 +72,11 @@ jobs:
             --base 0x10000000 --kernel_offset 0x00008000 \
             --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
             --pagesize 2048 --output boot.img
-          sha256sum boot.img arch/arm64/boot/Image arch/arm64/boot/dtb.img .config | tee hashes.txt
+          sha256sum boot.img arch/arm64/boot/Image arch/arm64/boot/dtb.img .config $CLANG_DIR/bin/clang | tee hashes.txt
           ls -la boot.img
       - uses: actions/upload-artifact@v4
         with:
-          name: note8-greenfix-v3
+          name: note8-greenfix-v3-clang
           path: |
             boot.img
             arch/arm64/boot/Image
@@ -94,4 +85,6 @@ jobs:
             smoke.log
             build.log
             hashes.txt
+            clang_version.txt
+            clang_sha256.txt
           if-no-files-found: error
