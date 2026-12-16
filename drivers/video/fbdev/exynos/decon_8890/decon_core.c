@@ -2828,6 +2828,49 @@ static ssize_t decon_fb_write(struct fb_info *info, const char __user *buf,
 	return 0;
 }
 
+/* S3CFB_POWER_MODE handler. Mode values are HWC2 numbering (OFF=0, DOZE=1, ON=2, DOZE_SUSPEND=3),
+ * identical to DECON_POWER_MODE; sender passes raw (graphics ExynosPrimaryDisplay.cpp:247).
+ * Locking: output_lock -> (DSIM ioctl) -> panel io_lock, same order as enable path.
+ * decon_enable() takes output_lock itself, so it is called WITHOUT the lock held here. */
+static int decon_set_doze_mode(struct decon_device *decon, u32 mode)
+{
+	int ret = 0;
+
+	if (decon->pdata->out_type != DECON_OUT_DSI)
+		return 0;
+
+	switch (mode) {
+	case 1: /* DOZE */
+		mutex_lock(&decon->output_lock);
+		if (decon->state != DECON_STATE_ON) {
+			mutex_unlock(&decon->output_lock);
+			ret = decon_enable(decon);
+			if (ret)
+				return ret;
+			mutex_lock(&decon->output_lock);
+		}
+		ret = v4l2_subdev_call(decon->output_sd, core, ioctl,
+				      DSIM_IOC_DOZE, NULL);
+		mutex_unlock(&decon->output_lock);
+		break;
+	case 3: /* DOZE_SUSPEND */
+		mutex_lock(&decon->output_lock);
+		ret = v4l2_subdev_call(decon->output_sd, core, ioctl,
+				      DSIM_IOC_DOZE_SUSPEND, NULL);
+		if (!ret)
+			decon->state = DECON_STATE_OFF;
+		mutex_unlock(&decon->output_lock);
+		break;
+	case 0: /* OFF: FBIOBLANK already handled by caller */
+	case 2: /* ON: FBIOBLANK UNBLANK already handled; sleep_out via blank path */
+		break;
+	default:
+		decon_err("DECON:ERR:%s:invalid mode : %d\n", __func__, mode);
+		ret = -EINVAL;
+	}
+
+	return ret;
+}
 static int decon_ioctl(struct fb_info *info, unsigned int cmd,
 			unsigned long arg)
 {
@@ -2920,6 +2963,19 @@ static int decon_ioctl(struct fb_info *info, unsigned int cmd,
 		}
 		break;
 
+	case S3CFB_POWER_MODE:
+		{
+			u32 mode;
+
+			if (get_user(mode, (u32 __user *)arg)) {
+				ret = -EFAULT;
+				break;
+			}
+			ret = decon_set_doze_mode(decon, mode);
+			if (ret)
+				decon_err("DECON:ERR:%s:failed to set doze mode\n", __func__);
+		}
+		break;
 	default:
 		ret = -ENOTTY;
 	}

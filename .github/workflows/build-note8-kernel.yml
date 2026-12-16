@@ -16,8 +16,7 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi mkbootimg zip
-          mkbootimg --version || true
+          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi zip binutils-aarch64-linux-gnu
       - name: Fetch matched Clang r416183b (7284624) — FAIL FAST, no fallback
         run: |
           set -euo pipefail
@@ -31,54 +30,65 @@ jobs:
           sha256sum "$CLANG_DIR/bin/clang" | tee clang_sha256.txt
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
           echo "TOOLCHAIN_VERIFIED clang r416183b (7284624)"
-      - name: Show toolchain
+      - name: Show toolchain + effective make vars
         run: |
+          set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
           which clang; clang --version | head -2
           git rev-parse HEAD; git log --oneline -3
-          aarch64-linux-gnu-gcc --version | head -1 || true
-      - name: Configure + smoke-compile patched objects (Clang)
+          echo "make CC probe (command-line override):"
+          make -s CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- -pn 2>/dev/null | grep -E '^CC = |^LLVM = ' | head -4 || true
+      - name: Configure (Clang on command line)
         run: |
           set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-          export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
-          echo "STAGE smoke-compiler: $(clang --version | head -1)" | tee -a smoke.log
-          make exynos8895-greatlte_defconfig
-          make -j$(nproc) drivers/video/fbdev/exynos/panel/panel_drv.o drivers/video/fbdev/exynos/panel/sysfs.o 2>&1 | tee -a smoke.log
-      - name: Full kernel build (Clang)
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- exynos8895-greatlte_defconfig
+      - name: Smoke-compile patched objects (Clang, verbose)
         run: |
           set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-          export LLVM=1 CC=clang CLANG_TRIPLE=aarch64-linux-gnu-
+          echo "STAGE smoke-compiler: $(clang --version | head -1)" | tee smoke.log
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- V=1 -j$(nproc) \
+            drivers/video/fbdev/exynos/panel/panel_drv.o \
+            drivers/video/fbdev/exynos/panel/sysfs.o \
+            drivers/video/fbdev/exynos/decon_8890/decon_core.o \
+            drivers/video/fbdev/exynos/decon_8890/dsim_drv.o 2>&1 | tee -a smoke.log
+          grep -c "clang" smoke.log || true
+      - name: Full kernel build (Clang, command-line CC)
+        run: |
+          set -euo pipefail
+          export PATH=$CLANG_DIR/bin:$PATH
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           echo "STAGE full-compiler: $(clang --version | head -1)" | tee build.log
-          make -j$(nproc) Image dtb.img 2>&1 | tee -a build.log
-      - name: Package boot.img (stock ramdisk, rebuilt dtb)
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) Image dtb.img 2>&1 | tee -a build.log
+      - name: Verify compiler banner in Image (FAIL if GCC)
         run: |
-          set -x
+          set -euo pipefail
           cp .config kernel.config
-          ls -la arch/arm64/boot/Image arch/arm64/boot/dtb.img ci_boot/stock_ramdisk.gz ci_boot/stock_dtb.img || true
-          echo "DTB rebuilt:"; sha256sum arch/arm64/boot/dtb.img; stat -c%s arch/arm64/boot/dtb.img
-          echo "DTB stock(trimmed from device BOOT):"; sha256sum ci_boot/stock_dtb.img; stat -c%s ci_boot/stock_dtb.img
-          mkbootimg --kernel arch/arm64/boot/Image \
-            --ramdisk ci_boot/stock_ramdisk.gz \
-            --dtb arch/arm64/boot/dtb.img \
-            --cmdline "buildvariant=userdebug" \
-            --base 0x10000000 --kernel_offset 0x00008000 \
-            --ramdisk_offset 0x01000000 --tags_offset 0x00000100 \
-            --pagesize 2048 --output boot.img
-          sha256sum boot.img arch/arm64/boot/Image arch/arm64/boot/dtb.img .config $CLANG_DIR/bin/clang | tee hashes.txt
-          ls -la boot.img
+          echo "== banner search =="
+          strings arch/arm64/boot/Image | grep -m2 "Linux version" || true
+          if strings arch/arm64/boot/Image | grep -m1 "clang version 12.0.5 (https://android.googlesource.com/toolchain/llvm-project c935d99d7cf2016289302412d708641d52d2f7ee)" > banner_clang.txt; then
+            echo "CLANG_BANNER_OK"; cat banner_clang.txt
+          else
+            echo "FAIL: expected Clang 7284624 banner not found in Image"; exit 1
+          fi
+          if strings arch/arm64/boot/Image | grep -m1 "gcc version" > banner_gcc.txt; then
+            echo "FAIL: GCC kernel compiler string present in Image:"; cat banner_gcc.txt; exit 1
+          fi
+          echo "BANNER_GATE_PASS"
+          sha256sum arch/arm64/boot/Image arch/arm64/boot/dtb.img .config $CLANG_DIR/bin/clang | tee hashes.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: note8-greenfix-v3-clang
+          name: note8-greenfix-v4-clang
           path: |
-            boot.img
             arch/arm64/boot/Image
             arch/arm64/boot/dtb.img
             kernel.config
@@ -87,4 +97,5 @@ jobs:
             hashes.txt
             clang_version.txt
             clang_sha256.txt
+            banner_clang.txt
           if-no-files-found: error

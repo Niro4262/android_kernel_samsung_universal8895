@@ -1223,12 +1223,16 @@ static int panel_set_finger_layer(struct panel_device *panel, void *arg)
 #endif
 
 #ifdef CONFIG_SUPPORT_DOZE
-/* Screen-on ALPM pulse. Caller (sysfs store) must hold panel->io_lock.
- * panel_doze() internally takes panel_bl->lock for the set-alpm segment (existing ioctl path). */
+/* Screen-on ALPM pulse (v3.1 + alpm_mode preset). Caller (sysfs store) holds panel->io_lock.
+ * panel_doze() internally takes panel_bl->lock for the set-alpm segment (existing ioctl path).
+ * Preset: panel_doze/__panel_seq_set_alpm relies on props.alpm_mode set externally (stock HAL/sysfs);
+ * without it getidx_lpm_table logs Invalid-mode and falls back to row 0. Preset LOW_BR for the pulse
+ * and restore saved mode on every exit path (OFF on success, saved on failure-with-restore). */
 int panel_fix_green(struct panel_device *panel)
 {
 	int ret;
 	int volt;
+	int saved_mode = panel->panel_data.props.alpm_mode;
 
 	if (panel->state.cur_state != PANEL_STATE_NORMAL ||
 	    panel->state.disp_on != PANEL_DISPLAY_ON) {
@@ -1237,12 +1241,15 @@ int panel_fix_green(struct panel_device *panel)
 		return -EINVAL;
 	}
 
+	panel->panel_data.props.alpm_mode = ALPM_LOW_BR;
 	panel_info("PANEL:INFO:%s:ALPM pulse start (screen-on)\n", __func__);
 	ret = panel_doze(panel);
 	if (ret) {
 		panel_err("PANEL:ERR:%s:failed to enter alpm (%d), restoring\n",
 			  __func__, ret);
 		panel_sleep_out(panel);
+		panel->panel_data.props.alpm_mode = saved_mode;
+		panel->panel_data.props.cur_alpm_mode = saved_mode;
 		return ret;
 	}
 
@@ -1251,8 +1258,11 @@ int panel_fix_green(struct panel_device *panel)
 	ret = panel_sleep_out(panel);
 	if (ret) {
 		panel_err("PANEL:ERR:%s:failed to exit alpm (%d)\n", __func__, ret);
-		return ret;
+		return ret; /* leave alpm_mode=LOW_BR: panel may still be in ALPM */
 	}
+
+	panel->panel_data.props.alpm_mode = ALPM_OFF;
+	panel->panel_data.props.cur_alpm_mode = ALPM_OFF;
 
 	volt = regulator_get_voltage(panel->pad.regulator[REGULATOR_1p6V]);
 	if (volt != BUCK_NORMAL_VOLT)

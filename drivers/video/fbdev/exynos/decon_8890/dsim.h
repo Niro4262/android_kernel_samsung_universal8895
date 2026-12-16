@@ -245,5 +245,7 @@ u32 dsim_reg_get_xres(u32 id);
 #define DSIM_IOC_PARTIAL_CMD		_IOW('D', 6, u32)
 #define DSIM_IOC_SET_PORCH		_IOW('D', 7, struct decon_lcd *)
 #define DSIM_IOC_DUMP			_IOW('D', 8, u32)
+#define DSIM_IOC_DOZE			_IOW('D', 9, u32)
+#define DSIM_IOC_DOZE_SUSPEND		_IOW('D', 10, u32)
 
 #endif /* __DSIM_H__ */

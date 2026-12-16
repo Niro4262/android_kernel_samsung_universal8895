@@ -974,6 +974,7 @@ static inline u32 win_end_pos(int x, int y,  u32 xres, u32 yres)
 #define S3CFB_WIN_CONFIG		_IOW('F', 209, \
 						struct decon_win_config_data)
 #define S3CFB_WIN_PSR_EXIT		_IOW('F', 210, int)
+#define S3CFB_POWER_MODE		_IOW('F', 223, __u32)
 
 #define DECON_IOC_LPD_EXIT_LOCK		_IOW('L', 0, u32)
 #define DECON_IOC_LPD_UNLOCK		_IOW('L', 1, u32)

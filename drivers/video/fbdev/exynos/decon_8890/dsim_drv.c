@@ -42,6 +42,7 @@
 #include "regs-dsim.h"
 #include "dsim.h"
 #include "decon.h"
+#include "../panel/panel_drv.h"
 
 static DEFINE_MUTEX(dsim_rd_wr_mutex);
 static DECLARE_COMPLETION(dsim_ph_wr_comp);
@@ -940,6 +941,71 @@ static int dsim_s_stream(struct v4l2_subdev *sd, int enable)
 		return dsim_disable(dsim);
 }
 
+
+#ifdef CONFIG_SUPPORT_DOZE
+/* Find panel v4l2 subdev by entity name (panel registers sd->name as "panel-sd.%d").
+ * DSIM entity has a single sink pad (no pad link to panel), so walk the media graph. */
+static struct v4l2_subdev *dsim_find_panel_sd(struct dsim_device *dsim)
+{
+	struct media_device *mdev = dsim->sd.entity.mdev;
+	struct media_entity *entity;
+
+	if (!mdev)
+		return NULL;
+
+	media_device_for_each_entity(mdev, entity) {
+		if (!strncmp(entity->name, "panel-sd", 8))
+			return media_entity_to_v4l2_subdev(entity);
+	}
+
+	return NULL;
+}
+
+static int dsim_doze(struct dsim_device *dsim)
+{
+	struct v4l2_subdev *psd;
+	int power_on = 1;
+	int ret;
+
+	psd = dsim_find_panel_sd(dsim);
+	if (!psd)
+		return -ENODEV;
+
+	if (dsim->state == DSIM_STATE_SUSPEND) {
+		ret = v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_SET_POWER,
+				     &power_on);
+		if (ret)
+			return ret;
+		dsim_reg_start(dsim->id, &dsim->clks_param.clks,
+			       DSIM_LANE_CLOCK | dsim->data_lane);
+		dsim->state = DSIM_STATE_HSCLKEN;
+	}
+
+	return v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_DOZE, NULL);
+}
+
+static int dsim_doze_suspend(struct dsim_device *dsim)
+{
+	struct v4l2_subdev *psd;
+	int ret;
+
+	psd = dsim_find_panel_sd(dsim);
+	if (!psd)
+		return -ENODEV;
+
+	ret = v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_DOZE, NULL);
+	if (ret)
+		return ret;
+
+	mutex_lock(&dsim_rd_wr_mutex);
+	del_timer(&dsim->cmd_timer);
+	mutex_unlock(&dsim_rd_wr_mutex);
+
+	dsim->state = DSIM_STATE_SUSPEND;
+
+	return ret;
+}
+#endif
 static long dsim_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 {
 	struct dsim_device *dsim = sd_to_dsim(sd);
@@ -983,6 +1049,18 @@ static long dsim_ioctl(struct v4l2_subdev *sd, unsigned int cmd, void *arg)
 	case DSIM_IOC_DUMP:
 		dsim_dump(dsim);
 		break;
+#ifdef CONFIG_SUPPORT_DOZE
+	case DSIM_IOC_DOZE:
+		ret = dsim_doze(dsim);
+		if (ret)
+			dev_err(dsim->dev, "DSIM:ERR:%s:failed to doze\n", __func__);
+		break;
+	case DSIM_IOC_DOZE_SUSPEND:
+		ret = dsim_doze_suspend(dsim);
+		if (ret)
+			dev_err(dsim->dev, "DSIM:ERR:%s:failed to doze suspend\n", __func__);
+		break;
+#endif
 	default:
 		dev_err(dsim->dev, "unsupported ioctl");
 		ret = -EINVAL;
