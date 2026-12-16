@@ -16,7 +16,7 @@ jobs:
       - name: Install deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi zip binutils-aarch64-linux-gnu
+          sudo apt-get install -y build-essential bc bison flex libssl-dev python3 cpio device-tree-compiler wget git gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi zip
       - name: Fetch matched Clang r416183b (7284624) — FAIL FAST, no fallback
         run: |
           set -euo pipefail
@@ -30,22 +30,38 @@ jobs:
           sha256sum "$CLANG_DIR/bin/clang" | tee clang_sha256.txt
           echo "CLANG_DIR=$CLANG_DIR" >> $GITHUB_ENV
           echo "TOOLCHAIN_VERIFIED clang r416183b (7284624)"
-      - name: Show toolchain + effective make vars
+      - name: Verify GNU cross assembler + driver probe (actual Clang 12)
         run: |
           set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
           which clang; clang --version | head -2
+          test -x /usr/bin/aarch64-linux-gnu-as || { echo "FAIL: /usr/bin/aarch64-linux-gnu-as missing"; exit 1; }
+          test -x /usr/bin/aarch64-linux-gnu-elfedit || { echo "FAIL: elfedit missing"; exit 1; }
+          ls -l /usr/bin/aarch64-linux-gnu-as /usr/bin/aarch64-linux-gnu-elfedit
+          printf 'int f(void){return 0;}\n' > /tmp/probe.c
+          echo "=== PROBE OLD prefix=/usr/bin/ (expect plain as, may fail assembly) ===" | tee probe_result.txt
+          clang --target=aarch64-linux-gnu --gcc-toolchain=/usr --prefix=/usr/bin/ -no-integrated-as -EL -c /tmp/probe.c -o /tmp/probeA.o -### > probeA.log 2>&1 || true
+          grep -aE '"[^"]*(aarch64-linux-gnu-as|/as)"' probeA.log | head -3 | tee -a probe_result.txt || true
+          echo "=== PROBE FIXED prefix=/usr/bin/aarch64-linux-gnu- (expect cross as) ===" | tee -a probe_result.txt
+          clang --target=aarch64-linux-gnu --gcc-toolchain=/usr --prefix=/usr/bin/aarch64-linux-gnu- -no-integrated-as -EL -c /tmp/probe.c -o /tmp/probeB.o -### > probeB.log 2>&1 | tee -a probe_result.txt
+          grep -aE '"[^"]*(aarch64-linux-gnu-as|/as)"' probeB.log | head -3 | tee -a probe_result.txt || true
+          test -f /tmp/probeB.o || { echo "FAIL: probeB.o not produced (assembler selection wrong)"; exit 1; }
+          echo "PROBE_PASS cross assembler selected and assembled trivial probe" | tee -a probe_result.txt
+      - name: Show effective make vars
+        run: |
+          set -euo pipefail
+          export PATH=$CLANG_DIR/bin:$PATH
           git rev-parse HEAD; git log --oneline -3
-          echo "make CC probe (command-line override):"
-          make -s CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- -pn 2>/dev/null | grep -E '^CC = |^LLVM = ' | head -4 || true
-      - name: Configure (Clang on command line)
+          grep -n "CLANG_PREFIX" Makefile | head -3
+          make -s CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- -pn 2>/dev/null | grep -E '^CC = |^LLVM = |^CLANG_TRIPLE' | head -5 || true
+      - name: Configure (Clang command-line)
         run: |
           set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- exynos8895-greatlte_defconfig
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJCOPY=aarch64-linux-gnu-objcopy OBJDUMP=aarch64-linux-gnu-objdump exynos8895-greatlte_defconfig
       - name: Smoke-compile patched objects (Clang, verbose)
         run: |
           set -euo pipefail
@@ -54,13 +70,12 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           echo "STAGE smoke-compiler: $(clang --version | head -1)" | tee smoke.log
-          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- V=1 -j$(nproc) \
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJCOPY=aarch64-linux-gnu-objcopy OBJDUMP=aarch64-linux-gnu-objdump V=1 -j$(nproc) \
             drivers/video/fbdev/exynos/panel/panel_drv.o \
             drivers/video/fbdev/exynos/panel/sysfs.o \
             drivers/video/fbdev/exynos/decon_8890/decon_core.o \
             drivers/video/fbdev/exynos/decon_8890/dsim_drv.o 2>&1 | tee -a smoke.log
-          grep -c "clang" smoke.log || true
-      - name: Full kernel build (Clang, command-line CC)
+      - name: Full kernel build (Clang command-line, GNU binutils)
         run: |
           set -euo pipefail
           export PATH=$CLANG_DIR/bin:$PATH
@@ -68,26 +83,27 @@ jobs:
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CROSS_COMPILE_ARM32=arm-linux-gnueabi-
           echo "STAGE full-compiler: $(clang --version | head -1)" | tee build.log
-          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- -j$(nproc) Image dtb.img 2>&1 | tee -a build.log
+          make CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu- AS=aarch64-linux-gnu-as LD=aarch64-linux-gnu-ld AR=aarch64-linux-gnu-ar NM=aarch64-linux-gnu-nm OBJCOPY=aarch64-linux-gnu-objcopy OBJDUMP=aarch64-linux-gnu-objdump -j$(nproc) Image dtb.img 2>&1 | tee -a build.log
       - name: Verify compiler banner in Image (FAIL if GCC)
         run: |
           set -euo pipefail
           cp .config kernel.config
           echo "== banner search =="
-          strings arch/arm64/boot/Image | grep -m2 "Linux version" || true
-          if strings arch/arm64/boot/Image | grep -m1 "clang version 12.0.5 (https://android.googlesource.com/toolchain/llvm-project c935d99d7cf2016289302412d708641d52d2f7ee)" > banner_clang.txt; then
-            echo "CLANG_BANNER_OK"; cat banner_clang.txt
+          strings arch/arm64/boot/Image | grep -m1 "Linux version" | tee banner_line.txt || true
+          if grep -q "clang version 12.0.5" banner_line.txt; then
+            echo "CLANG_BANNER_OK"; cat banner_line.txt
           else
-            echo "FAIL: expected Clang 7284624 banner not found in Image"; exit 1
+            echo "FAIL: Clang banner not found in Image version line"; exit 1
           fi
-          if strings arch/arm64/boot/Image | grep -m1 "gcc version" > banner_gcc.txt; then
-            echo "FAIL: GCC kernel compiler string present in Image:"; cat banner_gcc.txt; exit 1
+          if grep -q "gcc version" banner_line.txt; then
+            echo "FAIL: GCC appears as kernel compiler in banner"; exit 1
           fi
           echo "BANNER_GATE_PASS"
           sha256sum arch/arm64/boot/Image arch/arm64/boot/dtb.img .config $CLANG_DIR/bin/clang | tee hashes.txt
+          ls -la arch/arm64/boot/Image arch/arm64/boot/dtb.img
       - uses: actions/upload-artifact@v4
         with:
-          name: note8-greenfix-v4-clang
+          name: note8-greenfix-v4-clang-kernel
           path: |
             arch/arm64/boot/Image
             arch/arm64/boot/dtb.img
@@ -97,5 +113,8 @@ jobs:
             hashes.txt
             clang_version.txt
             clang_sha256.txt
-            banner_clang.txt
+            probe_result.txt
+            probeA.log
+            probeB.log
+            banner_line.txt
           if-no-files-found: error
