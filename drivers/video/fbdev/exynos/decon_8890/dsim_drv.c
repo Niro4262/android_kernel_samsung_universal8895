@@ -42,6 +42,7 @@
 #include "regs-dsim.h"
 #include "dsim.h"
 #include "decon.h"
+#include <media/v4l2-subdev.h>
 #include "../panel/panel_drv.h"
 
 static DEFINE_MUTEX(dsim_rd_wr_mutex);
@@ -945,35 +946,63 @@ static int dsim_s_stream(struct v4l2_subdev *sd, int enable)
 #ifdef CONFIG_SUPPORT_DOZE
 /* Find panel v4l2 subdev by entity name (panel registers sd->name as "panel-sd.%d").
  * DSIM entity has a single sink pad (no pad link to panel), so walk the media graph. */
-static struct v4l2_subdev *dsim_find_panel_sd(struct dsim_device *dsim)
+static int dsim_panel_match(struct device *dev, void *data)
 {
-	struct media_device *mdev = dsim->sd.entity.mdev;
-	struct media_entity *entity;
+	return 1; /* non-zero = match (bus.c bus_find_device semantics) */
+}
 
-	if (!mdev)
-		return NULL;
+/* Call a panel subdev ioctl, resolving the panel device per call.
+ * The panel driver initializes its embedded sd (panel_drv.c:1332-1342)
+ * but never registers it with the media device (no register call in probe),
+ * so media-graph traversal cannot find it. Resolution follows the tree's own
+ * exynos_mc.h module_name_to_driver_data pattern (driver_find +
+ * driver_find_device + dev_get_drvdata). driver_find_device returns the
+ * device with a reference held (bus.c get_device); it is released with
+ * put_device() after the call, so panel memory stays valid throughout.
+ * No caching: driver_find returns an unpinned driver pointer, safe here
+ * because panel-drv is built-in (never unloads). */
+static int dsim_panel_call(struct dsim_device *dsim, unsigned int cmd, void *arg)
+{
+	struct device_driver *drv;
+	struct device *dev;
+	struct panel_device *panel;
+	int ret;
 
-	media_device_for_each_entity(mdev, entity) {
-		if (!strncmp(entity->name, "panel-sd", 8))
-			return media_entity_to_v4l2_subdev(entity);
+	drv = driver_find("panel-drv", &platform_bus_type);
+	if (!drv)
+		return -ENODEV;
+
+	dev = driver_find_device(drv, NULL, NULL, dsim_panel_match);
+	if (!dev)
+		return -ENODEV;
+
+	/* Hold device_lock across drvdata read + call: serializes against
+	 * driver-core unbind/remove (which takes device_lock first), so the
+	 * panel cannot be torn down mid-ioctl. Lock order here is
+	 * output_lock -> device_lock -> io_lock; no reverse path exists
+	 * (panel ioctls never take device_lock). */
+	device_lock(dev);
+	panel = dev_get_drvdata(dev);
+	if (!panel) {
+		device_unlock(dev);
+		put_device(dev);
+		return -ENODEV;
 	}
 
-	return NULL;
+	ret = v4l2_subdev_call(&panel->sd, core, ioctl, cmd, arg);
+	device_unlock(dev);
+	put_device(dev);
+
+	return ret;
 }
 
 static int dsim_doze(struct dsim_device *dsim)
 {
-	struct v4l2_subdev *psd;
 	int power_on = 1;
 	int ret;
 
-	psd = dsim_find_panel_sd(dsim);
-	if (!psd)
-		return -ENODEV;
-
 	if (dsim->state == DSIM_STATE_SUSPEND) {
-		ret = v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_SET_POWER,
-				     &power_on);
+		ret = dsim_panel_call(dsim, PANEL_IOC_SET_POWER, &power_on);
 		if (ret)
 			return ret;
 		dsim_reg_start(dsim->id, &dsim->clks_param.clks,
@@ -981,19 +1010,14 @@ static int dsim_doze(struct dsim_device *dsim)
 		dsim->state = DSIM_STATE_HSCLKEN;
 	}
 
-	return v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_DOZE, NULL);
+	return dsim_panel_call(dsim, PANEL_IOC_DOZE, NULL);
 }
 
 static int dsim_doze_suspend(struct dsim_device *dsim)
 {
-	struct v4l2_subdev *psd;
 	int ret;
 
-	psd = dsim_find_panel_sd(dsim);
-	if (!psd)
-		return -ENODEV;
-
-	ret = v4l2_subdev_call(psd, core, ioctl, PANEL_IOC_DOZE, NULL);
+	ret = dsim_panel_call(dsim, PANEL_IOC_DOZE, NULL);
 	if (ret)
 		return ret;
 
