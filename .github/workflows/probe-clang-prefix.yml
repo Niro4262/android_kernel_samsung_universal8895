@@ -1,0 +1,48 @@
+name: probe-clang-prefix
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Locate clang (no installs)
+        run: |
+          set -x
+          which clang clang-12 clang-13 clang-14 clang-15 clang-17 clang-18 || true
+          clang --version 2>/dev/null | head -2 || clang-14 --version 2>/dev/null | head -2 || echo "NO_CLANG_PREINSTALLED"
+          ls /usr/bin/*clang* /usr/lib/llvm*/bin/clang 2>/dev/null || true
+      - name: Probe assembler selection with shims (no real assembly)
+        run: |
+          set -x
+          CLANG=$(command -v clang || command -v clang-14 || command -v clang-13 || command -v clang-12 || true)
+          if [ -z "$CLANG" ]; then echo "PROBE_RESULT NO_CLANG_AVAILABLE"; exit 1; fi
+          $CLANG --version | head -2 | tee probe_version.txt
+          mkdir -p fakeA fakePath
+          printf '#!/bin/sh\necho "SHIMCALLED plain-as args=$@" >> probe_shim.log\n' > fakeA/as
+          printf '#!/bin/sh\necho "SHIMCALLED prefixed-as args=$@" >> probe_shim.log\n' > fakeA/aarch64-linux-gnu-as
+          printf '#!/bin/sh\necho "SHIMCALLED path-as args=$@" >> probe_shim.log\n' > fakePath/as
+          chmod +x fakeA/as fakeA/aarch64-linux-gnu-as fakePath/as
+          printf 'int f(void){return 0;}\n' > probe.c
+          rm -f probe_shim.log
+          echo "=== PROBE A current-style: --prefix=fakeA/ (directory-only) ===" | tee -a probe_result.txt
+          PATH="$PWD/fakePath:$PATH" $CLANG --target=aarch64-linux-gnu --gcc-toolchain=$PWD/fakeA --prefix=$PWD/fakeA/ -no-integrated-as -EL -c probe.c -o probeA.o -### > probeA.log 2>&1 || true
+          grep -a "SHIMCALLED" probe_shim.log | tee -a probe_result.txt || echo "A: no shim called" | tee -a probe_result.txt
+          grep -aE "^\s*\"/.*(as|aarch64-linux-gnu-as)\"|clang.*-cc1" probeA.log | head -5 | tee -a probe_result.txt || true
+          rm -f probe_shim.log
+          echo "=== PROBE B fixed-style: --prefix=fakeA/aarch64-linux-gnu- (cross-suffixed) ===" | tee -a probe_result.txt
+          PATH="$PWD/fakePath:$PATH" $CLANG --target=aarch64-linux-gnu --gcc-toolchain=$PWD/fakeA --prefix=$PWD/fakeA/aarch64-linux-gnu- -no-integrated-as -EL -c probe.c -o probeB.o -### > probeB.log 2>&1 || true
+          grep -a "SHIMCALLED" probe_shim.log | tee -a probe_result.txt || echo "B: no shim called" | tee -a probe_result.txt
+          grep -aE "^\s*\"/.*(as|aarch64-linux-gnu-as)\"|clang.*-cc1" probeB.log | head -5 | tee -a probe_result.txt || true
+          cat probe_result.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: clang-prefix-probe
+          path: |
+            probe_result.txt
+            probeA.log
+            probeB.log
+            probe_version.txt
+          if-no-files-found: warn
